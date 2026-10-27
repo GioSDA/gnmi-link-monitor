@@ -1,0 +1,34 @@
+name: gnmi-example-lab
+
+mgmt:
+  network: clab-mgmt
+  ipv4-subnet: 172.20.20.0/24
+
+topology:
+  kinds:
+    nokia_srlinux:
+      image: ghcr.io/nokia/srlinux:24.10.1
+  nodes:
+    srl1:
+      kind: nokia_srlinux
+      mgmt-ipv4: 172.20.20.11
+    srl2:
+      kind: nokia_srlinux
+      mgmt-ipv4: 172.20.20.12
+    srl3:
+      kind: nokia_srlinux
+      mgmt-ipv4: 172.20.20.13
+    collector:
+  	kind: linux
+  	image: gnmi-kafka-collector:dev
+  	mgmt-ipv4: 172.20.20.50
+ 	env:
+    	GNMI_TARGETS: "172.20.20.11:57400,172.20.20.12:57400,172.20.20.13:57400"
+    	GNMI_USER: ${GNMI_USER}
+    	GNMI_PASS: ${GNMI_PASS}
+    	KAFKA_BROKERS: kafka:9092
+
+  links:
+    - endpoints: ["srl1:e1-1", "srl2:e1-1"]
+    - endpoints: ["srl2:e1-2", "srl3:e1-1"]
+    - endpoints: ["srl3:e1-2", "srl1:e1-2"]
