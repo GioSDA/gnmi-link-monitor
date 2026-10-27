@@ -2,3 +2,4 @@
 .env
 clab-*/
 *.test
+*.exe
