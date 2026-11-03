@@ -13,7 +13,9 @@ docker:
 	docker build -t gnmi-kafka-collector:dev .
 
 lab-up: docker
+	sudo docker compose -f deploy/compose/docker-compose.yml up -d --force-recreate
 	sudo -E containerlab deploy -t deploy/containerlab/topology.clab.yml
 
 lab-down:
 	sudo containerlab destroy -t deploy/containerlab/topology.clab.yml --cleanup
+	sudo docker compose -f deploy/compose/docker-compose.yml down
