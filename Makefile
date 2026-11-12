@@ -10,7 +10,7 @@ lint:
 	golangci-lint run
 
 docker:
-	docker build -t gnmi-kafka-collector:dev .
+	sudo docker build -t gnmi-kafka-collector:dev .
 
 lab-up: docker
 	sudo docker compose -f deploy/compose/docker-compose.yml up -d --force-recreate
