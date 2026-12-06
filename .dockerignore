@@ -1,0 +1,16 @@
+.git
+.github
+.gitignore
+.dockerignore
+.env
+.env.*
+bin/
+*.exe
+*.test
+*.out
+coverage.*
+deploy/
+**/clab-*/
+Makefile
+README.md
+LICENSE
