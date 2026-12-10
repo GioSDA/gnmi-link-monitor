@@ -23,10 +23,13 @@ topology:
       image: gnmi-kafka-collector:dev
       mgmt-ipv4: 172.20.20.50
       ports: ["2112:2112"]
+      binds:
+        - "__clabDir__/.tls/ca/ca.pem:/etc/ssl/certs/clab-ca.pem:ro"
       env:
         GNMI_TARGETS: "172.20.20.11:57400,172.20.20.12:57400,172.20.20.13:57400"
         GNMI_USER: ${GNMI_USER}
         GNMI_PASS: ${GNMI_PASS}
+        GNMI_CA_FILE: /etc/ssl/certs/clab-ca.pem
         KAFKA_BROKERS: kafka:9092
 
   links:

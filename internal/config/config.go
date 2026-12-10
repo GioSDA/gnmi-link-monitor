@@ -13,12 +13,12 @@ import (
 )
 
 const (
-	defaultMetricsAddr        = ":2112"
-	defaultSampleInterval     = 10 * time.Second
-	defaultTopicInterfaces    = "telemetry.interfaces"
-	defaultTopicBGP           = "telemetry.bgp"
-	defaultTopicLinkEvents    = "events.link"
-	defaultTopicAlerts        = "alerts"
+	defaultMetricsAddr     = ":2112"
+	defaultSampleInterval  = 10 * time.Second
+	defaultTopicInterfaces = "telemetry.interfaces"
+	defaultTopicBGP        = "telemetry.bgp"
+	defaultTopicLinkEvents = "events.link"
+	defaultTopicAlerts     = "alerts"
 )
 
 // LookupFunc matches os.LookupEnv for dependency-free testing.
