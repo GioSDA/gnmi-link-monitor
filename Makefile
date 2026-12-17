@@ -1,7 +1,8 @@
-.PHONY: build test lint docker net-up lab-up lab-down
+.PHONY: build test lint docker net-up cert-up lab-up lab-down
 
 DOCKER    ?= sudo docker
 CLAB_TOPO := deploy/containerlab/topology.clab.yml
+CA_DIR    := deploy/containerlab/.tls/ca
 MGMT_NET  := clab-mgmt
 ENV_FLAG  := $(if $(wildcard .env),--env-file .env,)
 COMPOSE   := $(DOCKER) compose $(ENV_FLAG) -f deploy/compose/docker-compose.yml
@@ -26,7 +27,14 @@ net-up:
 			--ip-range 172.20.20.128/25 \
 			$(MGMT_NET)
 
-lab-up: docker net-up
+cert-up:
+	@test -f $(CA_DIR)/ca.pem && test -f $(CA_DIR)/ca.key || \
+		(mkdir -p $(CA_DIR) && \
+		containerlab tools cert ca create -p $(CA_DIR) --cn "gnmi-example-lab lab CA" && \
+		chmod 600 $(CA_DIR)/ca.key && \
+		chmod 644 $(CA_DIR)/ca.pem)
+
+lab-up: docker net-up cert-up
 	$(COMPOSE) up -d --force-recreate --wait
 	@set -a && { [ ! -f .env ] || . ./.env; } && set +a && \
 		: "$${GNMI_USER:?GNMI_USER must be set in .env or environment}" && \
