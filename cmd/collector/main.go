@@ -13,6 +13,7 @@ import (
 	"github.com/GioSDA/gnmi-link-monitor/internal/gnmi"
 	"github.com/GioSDA/gnmi-link-monitor/internal/kafka"
 	"github.com/GioSDA/gnmi-link-monitor/internal/metrics"
+	"github.com/GioSDA/gnmi-link-monitor/internal/monitor"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -75,6 +76,11 @@ func run(ctx context.Context, logLevel *slog.LevelVar, logger *slog.Logger) erro
 		return fmt.Errorf("init gnmi client: %w", err)
 	}
 
+	forwarder, err := monitor.NewForwarder(producer, cfg.KafkaTopics, m, logger)
+	if err != nil {
+		return fmt.Errorf("init link forwarder: %w", err)
+	}
+
 	updates := make(chan gnmi.UpdateEvent, updatesBufferSize)
 
 	g, gCtx := errgroup.WithContext(ctx)
@@ -89,22 +95,7 @@ func run(ctx context.Context, logLevel *slog.LevelVar, logger *slog.Logger) erro
 	})
 
 	g.Go(func() error {
-		for {
-			select {
-			case <-gCtx.Done():
-				return nil
-			case ev, ok := <-updates:
-				if !ok {
-					return nil
-				}
-				logger.Debug("received gNMI update",
-					slog.String("target", ev.Target),
-					slog.String("path", ev.Path),
-					slog.Any("value", ev.Value),
-					slog.Bool("synced", ev.Synced),
-				)
-			}
-		}
+		return forwarder.Run(gCtx, updates)
 	})
 
 	m.SetReady(true)
