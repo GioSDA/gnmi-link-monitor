@@ -1,5 +1,10 @@
 name: gnmi-example-lab
 
+settings:
+  certificate-authority:
+    cert: .tls/ca/ca.pem
+    key: .tls/ca/ca.key
+
 mgmt:
   network: clab-mgmt
   ipv4-subnet: 172.20.20.0/24
@@ -24,7 +29,7 @@ topology:
       mgmt-ipv4: 172.20.20.50
       ports: ["2112:2112"]
       binds:
-        - "__clabDir__/.tls/ca/ca.pem:/etc/ssl/certs/clab-ca.pem:ro"
+        - ".tls/ca/ca.pem:/etc/ssl/certs/clab-ca.pem:ro"
       env:
         GNMI_TARGETS: "172.20.20.11:57400,172.20.20.12:57400,172.20.20.13:57400"
         GNMI_USER: ${GNMI_USER}
