@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"time"
 
 	"github.com/GioSDA/gnmi-link-monitor/internal/metrics"
@@ -291,17 +292,20 @@ func (c *Client) emitNotification(
 
 	for _, upd := range n.GetUpdate() {
 		pathStr, keys := FormatPath(prefix, upd.GetPath())
-		ev := UpdateEvent{
-			Target:    target,
-			Timestamp: ts,
-			Path:      pathStr,
-			Keys:      keys,
-			Value:     DecodeTypedValue(upd.GetVal()),
-			Synced:    synced,
-		}
-		c.incUpdate(target)
-		if err := sendEvent(ctx, out, ev); err != nil {
-			return err
+		leaves := expandLeafValues(pathStr, DecodeTypedValue(upd.GetVal()))
+		for _, leaf := range leaves {
+			ev := UpdateEvent{
+				Target:    target,
+				Timestamp: ts,
+				Path:      leaf.path,
+				Keys:      maps.Clone(keys),
+				Value:     leaf.value,
+				Synced:    synced,
+			}
+			c.incUpdate(target)
+			if err := sendEvent(ctx, out, ev); err != nil {
+				return err
+			}
 		}
 	}
 

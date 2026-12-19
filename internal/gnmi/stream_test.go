@@ -286,3 +286,123 @@ func TestClient_StreamTLSAndReconnect(t *testing.T) {
 		t.Errorf("gnmi_target_up after shutdown = %v, want 0", got)
 	}
 }
+
+func TestExpandLeafValues_JSONIETFObjects(t *testing.T) {
+	base := "/srl_nokia-interfaces:interface[name=ethernet-1/11]"
+
+	t.Run("single leaf object", func(t *testing.T) {
+		got := expandLeafValues(base, map[string]any{"oper-state": "down"})
+		if len(got) != 1 || got[0].path != base+"/oper-state" || got[0].value != "down" {
+			t.Fatalf("unexpected leaves: %+v", got)
+		}
+	})
+
+	t.Run("multi-leaf object emits deterministically", func(t *testing.T) {
+		got := expandLeafValues(base, map[string]any{
+			"oper-state":  "down",
+			"admin-state": "disable",
+		})
+		if len(got) != 2 {
+			t.Fatalf("len(leaves) = %d, want 2", len(got))
+		}
+		if got[0].path != base+"/admin-state" || got[0].value != "disable" {
+			t.Errorf("leaf[0] = %+v, want admin-state=disable", got[0])
+		}
+		if got[1].path != base+"/oper-state" || got[1].value != "down" {
+			t.Errorf("leaf[1] = %+v, want oper-state=down", got[1])
+		}
+	})
+
+	t.Run("nested object", func(t *testing.T) {
+		got := expandLeafValues("/interfaces/interface[name=ethernet-1/1]", map[string]any{
+			"state": map[string]any{"oper-status": "DOWN"},
+		})
+		if len(got) != 1 || got[0].path != "/interfaces/interface[name=ethernet-1/1]/state/oper-status" || got[0].value != "DOWN" {
+			t.Fatalf("unexpected leaves: %+v", got)
+		}
+	})
+
+	t.Run("root path avoids double slash", func(t *testing.T) {
+		got := expandLeafValues("/", map[string]any{"oper-state": "up"})
+		if len(got) != 1 || got[0].path != "/oper-state" || got[0].value != "up" {
+			t.Fatalf("unexpected leaves: %+v", got)
+		}
+	})
+
+	t.Run("empty object and slice values preserved", func(t *testing.T) {
+		empty := expandLeafValues(base, map[string]any{})
+		if len(empty) != 1 || empty[0].path != base {
+			t.Fatalf("empty object leaves = %+v", empty)
+		}
+		slice := expandLeafValues(base, map[string]any{"list": []any{"a", "b"}})
+		if len(slice) != 1 || slice[0].path != base+"/list" {
+			t.Fatalf("slice leaves = %+v", slice)
+		}
+		if vals, ok := slice[0].value.([]any); !ok || len(vals) != 2 {
+			t.Fatalf("slice value = %#v, want []any len 2", slice[0].value)
+		}
+	})
+
+	t.Run("scalar unchanged", func(t *testing.T) {
+		got := expandLeafValues(base+"/oper-state", "up")
+		if len(got) != 1 || got[0].path != base+"/oper-state" || got[0].value != "up" {
+			t.Fatalf("unexpected leaves: %+v", got)
+		}
+	})
+}
+
+func TestClient_EmitNotification_SRLinuxJSONIETFContainer(t *testing.T) {
+	m := metrics.New()
+	c := &Client{metrics: m}
+	out := make(chan UpdateEvent, 4)
+
+	notif := &gnmipb.Notification{
+		Timestamp: time.Date(2026, 12, 19, 7, 48, 3, 476050851, time.UTC).UnixNano(),
+		Update: []*gnmipb.Update{
+			{
+				Path: &gnmipb.Path{
+					Elem: []*gnmipb.PathElem{
+						{Name: "srl_nokia-interfaces:interface", Key: map[string]string{"name": "ethernet-1/11"}},
+					},
+				},
+				Val: &gnmipb.TypedValue{
+					Value: &gnmipb.TypedValue_JsonIetfVal{
+						JsonIetfVal: []byte(`{"oper-state":"down","admin-state":"disable"}`),
+					},
+				},
+			},
+		},
+	}
+
+	target := "172.20.20.13:57400"
+	if err := c.emitNotification(context.Background(), target, notif, false, out); err != nil {
+		t.Fatalf("emitNotification() error: %v", err)
+	}
+
+	if len(out) != 2 {
+		t.Fatalf("emitted events = %d, want 2", len(out))
+	}
+
+	ev1 := <-out
+	ev2 := <-out
+
+	if ev1.Path != "/srl_nokia-interfaces:interface[name=ethernet-1/11]/admin-state" || ev1.Value != "disable" {
+		t.Errorf("ev1 = %+v, want admin-state=disable", ev1)
+	}
+	if ev2.Path != "/srl_nokia-interfaces:interface[name=ethernet-1/11]/oper-state" || ev2.Value != "down" {
+		t.Errorf("ev2 = %+v, want oper-state=down", ev2)
+	}
+	if ev1.Keys["name"] != "ethernet-1/11" || ev2.Keys["name"] != "ethernet-1/11" {
+		t.Errorf("expected name=ethernet-1/11 keys on both events, got %v and %v", ev1.Keys, ev2.Keys)
+	}
+
+	// Keys maps must not alias across emitted leaf events.
+	ev1.Keys["name"] = "mutated"
+	if ev2.Keys["name"] != "ethernet-1/11" {
+		t.Errorf("ev2.Keys aliased ev1.Keys: %v", ev2.Keys)
+	}
+
+	if got := testutil.ToFloat64(m.GNMIUpdates.WithLabelValues(target)); got != 2 {
+		t.Errorf("gnmi_updates_total = %v, want 2", got)
+	}
+}

@@ -251,11 +251,42 @@ func partitionKey(target, iface string) string {
 }
 
 func isOperStatePath(path string) bool {
-	return strings.HasSuffix(path, "/oper-state") || strings.HasSuffix(path, "/oper-status")
+	leaf := lastPathElementName(path)
+	return leaf == "oper-state" || leaf == "oper-status"
 }
 
 func isAdminStatePath(path string) bool {
-	return strings.HasSuffix(path, "/admin-state") || strings.HasSuffix(path, "/admin-status")
+	leaf := lastPathElementName(path)
+	return leaf == "admin-state" || leaf == "admin-status"
+}
+
+func lastPathElementName(path string) string {
+	// Find the last '/' outside [...] key selectors so values like ethernet-1/11 are ignored.
+	inBrackets := false
+	lastSlash := -1
+	for i := 0; i < len(path); i++ {
+		switch path[i] {
+		case '[':
+			inBrackets = true
+		case ']':
+			inBrackets = false
+		case '/':
+			if !inBrackets {
+				lastSlash = i
+			}
+		}
+	}
+	if lastSlash == -1 || lastSlash+1 >= len(path) {
+		return ""
+	}
+	leaf := path[lastSlash+1:]
+	if strings.ContainsRune(leaf, '[') {
+		return ""
+	}
+	if _, after, hasPrefix := strings.Cut(leaf, ":"); hasPrefix {
+		leaf = after
+	}
+	return leaf
 }
 
 func normalizeStateValue(raw any) (string, bool) {

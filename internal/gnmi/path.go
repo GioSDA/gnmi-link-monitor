@@ -201,3 +201,39 @@ func decodeJSONBytes(raw []byte) any {
 	}
 	return string(raw)
 }
+
+type leafValue struct {
+	path  string
+	value any
+}
+
+// expandLeafValues flattens JSON object payloads (as emitted by Nokia SR Linux
+// with Encoding_JSON_IETF on parent container paths) into deterministic leaf
+// path/value pairs. Non-object values and empty objects are returned unchanged.
+func expandLeafValues(basePath string, value any) []leafValue {
+	obj, ok := value.(map[string]any)
+	if !ok || len(obj) == 0 {
+		return []leafValue{{path: basePath, value: value}}
+	}
+
+	keys := make([]string, 0, len(obj))
+	for k := range obj {
+		keys = append(keys, k)
+	}
+	// Sorting ensures deterministic emission order (e.g. admin-state before oper-state).
+	slices.Sort(keys)
+
+	var out []leafValue
+	for _, k := range keys {
+		childPath := joinChildPath(basePath, k)
+		out = append(out, expandLeafValues(childPath, obj[k])...)
+	}
+	return out
+}
+
+func joinChildPath(basePath, child string) string {
+	if basePath == "" || basePath == "/" {
+		return "/" + child
+	}
+	return basePath + "/" + child
+}

@@ -253,3 +253,61 @@ func TestForwarder_RunResilienceAndValidation(t *testing.T) {
 		t.Errorf("records = %d, want 1", len(pub.records))
 	}
 }
+
+func TestForwarder_ModulePrefixedPathsAndBracketSafety(t *testing.T) {
+	pub := &stubPublisher{}
+	m := metrics.New()
+	f, err := NewForwarder(pub, defaultTopics(), m, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("NewForwarder() error: %v", err)
+	}
+
+	target := "172.20.20.13:57400"
+	iface := "ethernet-1/11"
+
+	// Module-prefixed leaf paths must be recognized for admin-state and oper-state tracking.
+	if err := f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target,
+		Path:   "/srl_nokia-interfaces:interface[name=ethernet-1/11]/srl_nokia-interfaces:admin-state",
+		Keys:   map[string]string{"name": iface},
+		Value:  "disable",
+	}); err != nil {
+		t.Fatalf("Handle(admin-state) error: %v", err)
+	}
+	if err := f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target,
+		Path:   "/srl_nokia-interfaces:interface[name=ethernet-1/11]/srl_nokia-interfaces:oper-state",
+		Keys:   map[string]string{"name": iface},
+		Value:  "up",
+	}); err != nil {
+		t.Fatalf("Handle(up) error: %v", err)
+	}
+	if err := f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target,
+		Path:   "/srl_nokia-interfaces:interface[name=ethernet-1/11]/srl_nokia-interfaces:oper-state",
+		Keys:   map[string]string{"name": iface},
+		Value:  "down",
+	}); err != nil {
+		t.Fatalf("Handle(down) error: %v", err)
+	}
+
+	if got := testutil.ToFloat64(m.InterfaceOperStatus.WithLabelValues(target, iface)); got != 0 {
+		t.Errorf("gnmi_interface_oper_status = %v, want 0", got)
+	}
+	if got := testutil.ToFloat64(m.LinkTransitions.WithLabelValues(target, iface, "down")); got != 1 {
+		t.Errorf("gnmi_link_transitions_total(down) = %v, want 1", got)
+	}
+
+	alert, ok := pub.records[len(pub.records)-1].payload.(Alert)
+	if !ok || alert.Status != "firing" || alert.Severity != "warning" {
+		t.Errorf("expected warning firing alert, got %+v", pub.records[len(pub.records)-1])
+	}
+
+	// Ensure slashes inside [...] key selectors never match as a leaf name.
+	if isOperStatePath("/interface[name=foo/oper-state]") {
+		t.Error("expected key selector containing /oper-state not to match oper-state leaf")
+	}
+	if isAdminStatePath("/interface[name=foo/admin-state]") {
+		t.Error("expected key selector containing /admin-state not to match admin-state leaf")
+	}
+}
