@@ -32,12 +32,13 @@ services:
         condition: service_healthy
     restart: "no"
     entrypoint: ["/bin/bash", "-c"]
-    command: |
-      set -e
-      for t in telemetry.interfaces telemetry.bgp events.link alerts; do
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
-          --create --if-not-exists --topic "$$t" --partitions 3 --replication-factor 1
-      done
+    command:
+      - |
+        set -e
+        for t in telemetry.interfaces telemetry.bgp events.link alerts; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+            --create --if-not-exists --topic "$$t" --partitions 3 --replication-factor 1
+        done
 
   kafka-ui:
     image: provectuslabs/kafka-ui:latest
