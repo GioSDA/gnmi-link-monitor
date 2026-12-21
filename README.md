@@ -1,5 +1,5 @@
 # gNMI Link Monitor
-A gNMI telemetry monitor written in Go - Detects track link failures via Kafka and exposes Prometheus metrics for alerting.
+A gNMI telemetry monitor written in Go - Detects & tracks link failures via Kafka and exposes Prometheus metrics for alerting.
 
 ## Prerequisites
 - Linux, or WSL2 with systemd
