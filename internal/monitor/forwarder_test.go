@@ -311,3 +311,211 @@ func TestForwarder_ModulePrefixedPathsAndBracketSafety(t *testing.T) {
 		t.Error("expected key selector containing /admin-state not to match admin-state leaf")
 	}
 }
+
+func TestForwarder_TransitionDelayHandlesOutOfOrderAdminDisable(t *testing.T) {
+	pub := &stubPublisher{}
+	m := metrics.New()
+	f, err := NewForwarder(
+		pub,
+		defaultTopics(),
+		m,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		WithTransitionDelay(50*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("NewForwarder() error: %v", err)
+	}
+
+	target := "172.20.20.11:57400"
+	iface := "ethernet-1/1"
+	ts := time.Date(2026, 12, 21, 23, 12, 50, 0, time.UTC)
+
+	// Baseline: admin enable, oper up.
+	_ = f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target, Timestamp: ts, Path: "/srl_nokia-interfaces:interface[name=ethernet-1/1]/admin-state",
+		Keys: map[string]string{"name": iface}, Value: "enable",
+	})
+	_ = f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target, Timestamp: ts, Path: "/srl_nokia-interfaces:interface[name=ethernet-1/1]/oper-state",
+		Keys: map[string]string{"name": iface}, Value: "up",
+	})
+
+	// oper-state "down" arrives BEFORE admin-state "disable".
+	if err := f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target, Timestamp: ts.Add(1 * time.Second),
+		Path: "/srl_nokia-interfaces:interface[name=ethernet-1/1]/oper-state",
+		Keys: map[string]string{"name": iface}, Value: "down", Synced: true,
+	}); err != nil {
+		t.Fatalf("Handle(down) error: %v", err)
+	}
+
+	// Raw metric updates immediately, while alert is deferred.
+	if got := testutil.ToFloat64(m.InterfaceOperStatus.WithLabelValues(target, iface)); got != 0 {
+		t.Errorf("gnmi_interface_oper_status = %v, want 0", got)
+	}
+	for _, r := range pub.records {
+		if r.topic == "alerts" || r.topic == "events.link" {
+			t.Fatalf("expected down transition to be deferred, got %+v", r)
+		}
+	}
+
+	// Trailing admin-state "disable" arrives within the window -> flushes immediately as warning.
+	if err := f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target, Timestamp: ts.Add(1005 * time.Millisecond),
+		Path: "/srl_nokia-interfaces:interface[name=ethernet-1/1]/admin-state",
+		Keys: map[string]string{"name": iface}, Value: "disable", Synced: true,
+	}); err != nil {
+		t.Fatalf("Handle(admin disable) error: %v", err)
+	}
+
+	var alerts []Alert
+	for _, r := range pub.records {
+		if r.topic == "alerts" {
+			alerts = append(alerts, r.payload.(Alert))
+		}
+	}
+	if len(alerts) != 1 {
+		t.Fatalf("alerts len = %d, want 1", len(alerts))
+	}
+	if alerts[0].Severity != "warning" || alerts[0].AdminState != "disable" || alerts[0].Status != "firing" {
+		t.Errorf("unexpected alert: %+v", alerts[0])
+	}
+	if !alerts[0].Timestamp.Equal(ts.Add(1 * time.Second)) {
+		t.Errorf("alert timestamp = %v, want original down event timestamp %v", alerts[0].Timestamp, ts.Add(1*time.Second))
+	}
+}
+
+func TestForwarder_TransitionDelayFlushesCriticalViaRunTimer(t *testing.T) {
+	pub := &stubPublisher{}
+	m := metrics.New()
+	f, err := NewForwarder(
+		pub,
+		defaultTopics(),
+		m,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		WithTransitionDelay(30*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("NewForwarder() error: %v", err)
+	}
+
+	target := "172.20.20.12:57400"
+	iface := "ethernet-1/1"
+	ch := make(chan gnmi.UpdateEvent, 4)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- f.Run(ctx, ch)
+	}()
+
+	ch <- gnmi.UpdateEvent{
+		Target: target, Path: "/interface[name=ethernet-1/1]/admin-state",
+		Keys: map[string]string{"name": iface}, Value: "enable",
+	}
+	ch <- gnmi.UpdateEvent{
+		Target: target, Path: "/interface[name=ethernet-1/1]/oper-state",
+		Keys: map[string]string{"name": iface}, Value: "up",
+	}
+	ch <- gnmi.UpdateEvent{
+		Target: target, Path: "/interface[name=ethernet-1/1]/oper-state",
+		Keys: map[string]string{"name": iface}, Value: "down", Synced: true,
+	}
+
+	// Wait longer than transitionDelay so timer fires inside Run() (not EOF flush).
+	time.Sleep(100 * time.Millisecond)
+	close(ch)
+
+	if err := <-done; err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+
+	var alerts []Alert
+	for _, r := range pub.records {
+		if r.topic == "alerts" {
+			alerts = append(alerts, r.payload.(Alert))
+		}
+	}
+	if len(alerts) != 1 {
+		t.Fatalf("alerts len = %d, want 1", len(alerts))
+	}
+	if alerts[0].Severity != "critical" || alerts[0].AdminState != "enable" {
+		t.Errorf("unexpected peer alert: %+v", alerts[0])
+	}
+	if got := testutil.ToFloat64(m.LinkTransitions.WithLabelValues(target, iface, "down")); got != 1 {
+		t.Errorf("gnmi_link_transitions_total(down) = %v, want 1", got)
+	}
+}
+
+func TestForwarder_FastRecoveryAndFlushOnClose(t *testing.T) {
+	pub := &stubPublisher{}
+	f, err := NewForwarder(
+		pub,
+		defaultTopics(),
+		nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		WithTransitionDelay(200*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("NewForwarder() error: %v", err)
+	}
+
+	target := "172.20.20.11:57400"
+	iface := "ethernet-1/2"
+
+	// Fast down -> up within delay emits both down (critical) and recovery (resolved).
+	_ = f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target, Path: "/interface[name=ethernet-1/2]/admin-state",
+		Keys: map[string]string{"name": iface}, Value: "enable",
+	})
+	_ = f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target, Path: "/interface[name=ethernet-1/2]/oper-state",
+		Keys: map[string]string{"name": iface}, Value: "up",
+	})
+	_ = f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target, Path: "/interface[name=ethernet-1/2]/oper-state",
+		Keys: map[string]string{"name": iface}, Value: "down",
+	})
+	_ = f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target, Path: "/interface[name=ethernet-1/2]/oper-state",
+		Keys: map[string]string{"name": iface}, Value: "up",
+	})
+
+	var alerts []Alert
+	for _, r := range pub.records {
+		if r.topic == "alerts" {
+			alerts = append(alerts, r.payload.(Alert))
+		}
+	}
+	if len(alerts) != 2 {
+		t.Fatalf("alerts len = %d, want 2 (firing + resolved)", len(alerts))
+	}
+	if alerts[0].Status != "firing" || alerts[0].Severity != "critical" {
+		t.Errorf("alerts[0] = %+v, want firing critical", alerts[0])
+	}
+	if alerts[1].Status != "resolved" || alerts[1].Severity != "resolved" {
+		t.Errorf("alerts[1] = %+v, want resolved", alerts[1])
+	}
+
+	// Closing updates channel flushes any pending down transition before exit.
+	ch := make(chan gnmi.UpdateEvent, 1)
+	ch <- gnmi.UpdateEvent{
+		Target: target, Path: "/interface[name=ethernet-1/2]/oper-state",
+		Keys: map[string]string{"name": iface}, Value: "down",
+	}
+	close(ch)
+	if err := f.Run(context.Background(), ch); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	alerts = nil
+	for _, r := range pub.records {
+		if r.topic == "alerts" {
+			alerts = append(alerts, r.payload.(Alert))
+		}
+	}
+	if len(alerts) != 3 || alerts[2].Status != "firing" {
+		t.Fatalf("expected 3rd firing alert flushed on channel close, got %+v", alerts)
+	}
+}

@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	updatesBufferSize = 256
-	kafkaPingTimeout  = 5 * time.Second
+	updatesBufferSize   = 256
+	kafkaPingTimeout    = 5 * time.Second
+	linkTransitionDelay = 500 * time.Millisecond
 )
 
 func main() {
@@ -76,7 +77,7 @@ func run(ctx context.Context, logLevel *slog.LevelVar, logger *slog.Logger) erro
 		return fmt.Errorf("init gnmi client: %w", err)
 	}
 
-	forwarder, err := monitor.NewForwarder(producer, cfg.KafkaTopics, m, logger)
+	forwarder, err := monitor.NewForwarder(producer, cfg.KafkaTopics, m, logger, monitor.WithTransitionDelay(linkTransitionDelay))
 	if err != nil {
 		return fmt.Errorf("init link forwarder: %w", err)
 	}

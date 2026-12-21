@@ -55,18 +55,46 @@ type linkState struct {
 	adminState string
 }
 
+type pendingTransition struct {
+	ev         gnmi.UpdateEvent
+	iface      string
+	prev       string
+	curr       string
+	adminState string
+	key        string
+	due        time.Time
+}
+
+// Option configures optional Forwarder behavior.
+type Option func(*Forwarder)
+
+// WithTransitionDelay defers publishing down transitions for up to d so an
+// out-of-order admin-state "disable" notification from the same change can
+// downgrade severity from "critical" to "warning".
+func WithTransitionDelay(d time.Duration) Option {
+	return func(f *Forwarder) {
+		if d < 0 {
+			d = 0
+		}
+		f.transitionDelay = d
+	}
+}
+
 // Forwarder tracks per-interface state and forwards gNMI updates, link transitions, and alerts.
 type Forwarder struct {
-	pub            Publisher
-	topics         config.Topics
-	metrics        *metrics.Metrics
-	logger         *slog.Logger
-	publishTimeout time.Duration
-	states         map[linkKey]linkState
+	pub             Publisher
+	topics          config.Topics
+	metrics         *metrics.Metrics
+	logger          *slog.Logger
+	publishTimeout  time.Duration
+	transitionDelay time.Duration
+	now             func() time.Time
+	states          map[linkKey]linkState
+	pending         map[linkKey]*pendingTransition
 }
 
 // NewForwarder constructs a Forwarder for processing gNMI UpdateEvents.
-func NewForwarder(pub Publisher, topics config.Topics, m *metrics.Metrics, logger *slog.Logger) (*Forwarder, error) {
+func NewForwarder(pub Publisher, topics config.Topics, m *metrics.Metrics, logger *slog.Logger, opts ...Option) (*Forwarder, error) {
 	if pub == nil {
 		return nil, errors.New("publisher must not be nil")
 	}
@@ -74,14 +102,22 @@ func NewForwarder(pub Publisher, topics config.Topics, m *metrics.Metrics, logge
 		logger = slog.Default()
 	}
 
-	return &Forwarder{
+	f := &Forwarder{
 		pub:            pub,
 		topics:         topics,
 		metrics:        m,
 		logger:         logger,
 		publishTimeout: defaultPublishTimeout,
+		now:            time.Now,
 		states:         make(map[linkKey]linkState),
-	}, nil
+		pending:        make(map[linkKey]*pendingTransition),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(f)
+		}
+	}
+	return f, nil
 }
 
 // Run consumes gNMI UpdateEvents until updates is closed or ctx is cancelled.
@@ -91,25 +127,113 @@ func (f *Forwarder) Run(ctx context.Context, updates <-chan gnmi.UpdateEvent) er
 	}
 
 	for {
+		due, hasPending := f.nextPendingDue()
+		if !hasPending {
+			select {
+			case <-ctx.Done():
+				return nil
+			case ev, ok := <-updates:
+				if !ok {
+					f.flushAllWithLog(ctx)
+					return nil
+				}
+				f.handleWithLog(ctx, ev)
+			}
+			continue
+		}
+
+		wait := time.Until(due)
+		if wait < 0 {
+			wait = 0
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil
 		case ev, ok := <-updates:
+			timer.Stop()
 			if !ok {
+				f.flushAllWithLog(ctx)
 				return nil
 			}
-			pubCtx, cancel := context.WithTimeout(ctx, f.publishTimeout)
-			err := f.Handle(pubCtx, ev)
-			cancel()
-			if err != nil && ctx.Err() == nil {
-				f.logger.Error("failed to forward gNMI update",
-					slog.String("target", ev.Target),
-					slog.String("path", ev.Path),
-					slog.Any("error", err),
-				)
-			}
+			f.handleWithLog(ctx, ev)
+		case <-timer.C:
+			f.flushDueWithLog(ctx, f.now())
 		}
 	}
+}
+
+func (f *Forwarder) handleWithLog(ctx context.Context, ev gnmi.UpdateEvent) {
+	pubCtx, cancel := context.WithTimeout(ctx, f.publishTimeout)
+	err := f.Handle(pubCtx, ev)
+	cancel()
+	if err != nil && ctx.Err() == nil {
+		f.logger.Error("failed to forward gNMI update",
+			slog.String("target", ev.Target),
+			slog.String("path", ev.Path),
+			slog.Any("error", err),
+		)
+	}
+}
+
+func (f *Forwarder) flushDueWithLog(ctx context.Context, now time.Time) {
+	pubCtx, cancel := context.WithTimeout(ctx, f.publishTimeout)
+	err := f.flushDue(pubCtx, now)
+	cancel()
+	if err != nil && ctx.Err() == nil {
+		f.logger.Error("failed to flush pending link transitions", slog.Any("error", err))
+	}
+}
+
+func (f *Forwarder) flushAllWithLog(ctx context.Context) {
+	if len(f.pending) == 0 {
+		return
+	}
+	pubCtx, cancel := context.WithTimeout(ctx, f.publishTimeout)
+	err := f.Flush(pubCtx)
+	cancel()
+	if err != nil && ctx.Err() == nil {
+		f.logger.Error("failed to flush pending link transitions", slog.Any("error", err))
+	}
+}
+
+// Flush emits all deferred link transitions immediately.
+func (f *Forwarder) Flush(ctx context.Context) error {
+	var errs []error
+	for lk, p := range f.pending {
+		delete(f.pending, lk)
+		if err := f.emitTransition(ctx, p.ev, p.iface, p.prev, p.curr, p.adminState, p.key); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (f *Forwarder) flushDue(ctx context.Context, now time.Time) error {
+	var errs []error
+	for lk, p := range f.pending {
+		if now.Before(p.due) {
+			continue
+		}
+		delete(f.pending, lk)
+		if err := f.emitTransition(ctx, p.ev, p.iface, p.prev, p.curr, p.adminState, p.key); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (f *Forwarder) nextPendingDue() (time.Time, bool) {
+	var earliest time.Time
+	found := false
+	for _, p := range f.pending {
+		if !found || p.due.Before(earliest) {
+			earliest = p.due
+			found = true
+		}
+	}
+	return earliest, found
 }
 
 // Handle forwards a single UpdateEvent to telemetry.interfaces and emits transition events/alerts.
@@ -134,6 +258,13 @@ func (f *Forwarder) Handle(ctx context.Context, ev gnmi.UpdateEvent) error {
 		if val, ok := normalizeStateValue(ev.Value); ok {
 			state.adminState = val
 			f.states[lk] = state
+			if p, hasPending := f.pending[lk]; hasPending && isAdminDisabled(val) {
+				p.adminState = val
+				delete(f.pending, lk)
+				if err := f.emitTransition(ctx, p.ev, p.iface, p.prev, p.curr, p.adminState, p.key); err != nil {
+					errs = append(errs, err)
+				}
+			}
 		}
 	case isOperStatePath(ev.Path):
 		curr, ok := normalizeStateValue(ev.Value)
@@ -150,7 +281,38 @@ func (f *Forwarder) Handle(ctx context.Context, ev gnmi.UpdateEvent) error {
 		state.operState = curr
 		f.states[lk] = state
 
+		if p, hasPending := f.pending[lk]; hasPending {
+			if isUp {
+				// Emit the deferred down transition with its captured admin_state before recovery.
+				delete(f.pending, lk)
+				if err := f.emitTransition(ctx, p.ev, p.iface, p.prev, p.curr, p.adminState, p.key); err != nil {
+					errs = append(errs, err)
+				}
+				if err := f.emitTransition(ctx, ev, iface, prev, curr, state.adminState, key); err != nil {
+					errs = append(errs, err)
+				}
+				return errors.Join(errs...)
+			}
+			if prev != curr {
+				p.ev = ev
+				p.curr = curr
+			}
+			return errors.Join(errs...)
+		}
+
 		if prev != "" && prev != curr {
+			if f.transitionDelay > 0 && !isUp && !isAdminDisabled(state.adminState) {
+				f.pending[lk] = &pendingTransition{
+					ev:         ev,
+					iface:      iface,
+					prev:       prev,
+					curr:       curr,
+					adminState: state.adminState,
+					key:        key,
+					due:        f.now().Add(f.transitionDelay),
+				}
+				return errors.Join(errs...)
+			}
 			if err := f.emitTransition(ctx, ev, iface, prev, curr, state.adminState, key); err != nil {
 				errs = append(errs, err)
 			}
@@ -208,7 +370,7 @@ func (f *Forwarder) emitTransition(
 func buildAlert(ev LinkEvent) (Alert, bool) {
 	if ev.CurrentState != "up" {
 		severity := "critical"
-		if ev.AdminState == "disable" || ev.AdminState == "disabled" {
+		if isAdminDisabled(ev.AdminState) {
 			severity = "warning"
 		}
 		return Alert{
@@ -241,6 +403,10 @@ func buildAlert(ev LinkEvent) (Alert, bool) {
 	}
 
 	return Alert{}, false
+}
+
+func isAdminDisabled(adminState string) bool {
+	return adminState == "disable" || adminState == "disabled"
 }
 
 func partitionKey(target, iface string) string {
