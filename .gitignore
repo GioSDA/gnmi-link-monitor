@@ -4,3 +4,4 @@ clab-*/
 .tls/
 *.test
 *.exe
+*.out
