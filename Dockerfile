@@ -7,4 +7,5 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/collector ./cmd/co
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/collector /collector
+EXPOSE 2112
 ENTRYPOINT ["/collector"]
