@@ -14,11 +14,14 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 )
 
 const (
-	defaultInitialBackoff = 1 * time.Second
-	defaultMaxBackoff     = 30 * time.Second
+	defaultInitialBackoff   = 1 * time.Second
+	defaultMaxBackoff       = 30 * time.Second
+	defaultKeepaliveTime    = 30 * time.Second
+	defaultKeepaliveTimeout = 10 * time.Second
 )
 
 // UpdateEvent represents a normalized gNMI telemetry update or delete notification.
@@ -41,13 +44,15 @@ type SubscriptionSpec struct {
 
 // StreamConfig configures a multi-target gNMI streaming client.
 type StreamConfig struct {
-	Targets        []string
-	Username       string
-	Password       string
-	TLS            TLSOptions
-	Subscriptions  []SubscriptionSpec
-	InitialBackoff time.Duration
-	MaxBackoff     time.Duration
+	Targets          []string
+	Username         string
+	Password         string
+	TLS              TLSOptions
+	Subscriptions    []SubscriptionSpec
+	InitialBackoff   time.Duration
+	MaxBackoff       time.Duration
+	KeepaliveTime    time.Duration
+	KeepaliveTimeout time.Duration
 }
 
 // DefaultInterfaceSubscriptions returns the default ON_CHANGE subscriptions for link monitoring.
@@ -70,6 +75,7 @@ type Client struct {
 	creds      credentials.TransportCredentials
 	rpcCreds   MetadataCredentials
 	subReq     *gnmipb.SubscribeRequest
+	keepalive  keepalive.ClientParameters
 	metrics    *metrics.Metrics
 	logger     *slog.Logger
 	initBack   time.Duration
@@ -112,6 +118,15 @@ func NewClient(cfg StreamConfig, m *metrics.Metrics, logger *slog.Logger) (*Clie
 		maxBack = initBack
 	}
 
+	keepaliveTime := cfg.KeepaliveTime
+	if keepaliveTime <= 0 {
+		keepaliveTime = defaultKeepaliveTime
+	}
+	keepaliveTimeout := cfg.KeepaliveTimeout
+	if keepaliveTimeout <= 0 {
+		keepaliveTimeout = defaultKeepaliveTimeout
+	}
+
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -124,7 +139,12 @@ func NewClient(cfg StreamConfig, m *metrics.Metrics, logger *slog.Logger) (*Clie
 			Password:       cfg.Password,
 			AllowPlaintext: cfg.TLS.Insecure,
 		},
-		subReq:     subReq,
+		subReq: subReq,
+		keepalive: keepalive.ClientParameters{
+			Time:                keepaliveTime,
+			Timeout:             keepaliveTimeout,
+			PermitWithoutStream: false,
+		},
 		metrics:    m,
 		logger:     logger,
 		initBack:   initBack,
@@ -231,6 +251,7 @@ func (c *Client) streamOnce(ctx context.Context, target string, out chan<- Updat
 		target,
 		grpc.WithTransportCredentials(c.creds),
 		grpc.WithPerRPCCredentials(c.rpcCreds),
+		grpc.WithKeepaliveParams(c.keepalive),
 	)
 	if err != nil {
 		return false, fmt.Errorf("create gRPC client: %w", err)

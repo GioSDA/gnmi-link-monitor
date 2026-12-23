@@ -406,3 +406,64 @@ func TestClient_EmitNotification_SRLinuxJSONIETFContainer(t *testing.T) {
 		t.Errorf("gnmi_updates_total = %v, want 2", got)
 	}
 }
+
+func TestNewClient_KeepaliveParams(t *testing.T) {
+	baseCfg := func() StreamConfig {
+		return StreamConfig{
+			Targets:  []string{"127.0.0.1:57400"},
+			Username: "admin",
+			Password: "secret",
+			TLS:      TLSOptions{Insecure: true},
+		}
+	}
+
+	t.Run("defaults", func(t *testing.T) {
+		c, err := NewClient(baseCfg(), nil, nil)
+		if err != nil {
+			t.Fatalf("NewClient() error: %v", err)
+		}
+		if c.keepalive.Time != defaultKeepaliveTime {
+			t.Errorf("keepalive.Time = %v, want %v", c.keepalive.Time, defaultKeepaliveTime)
+		}
+		if c.keepalive.Timeout != defaultKeepaliveTimeout {
+			t.Errorf("keepalive.Timeout = %v, want %v", c.keepalive.Timeout, defaultKeepaliveTimeout)
+		}
+		if c.keepalive.PermitWithoutStream {
+			t.Error("expected keepalive.PermitWithoutStream to be false")
+		}
+	})
+
+	t.Run("negative values fall back to defaults", func(t *testing.T) {
+		cfg := baseCfg()
+		cfg.KeepaliveTime = -5 * time.Second
+		cfg.KeepaliveTimeout = -2 * time.Second
+
+		c, err := NewClient(cfg, nil, nil)
+		if err != nil {
+			t.Fatalf("NewClient() error: %v", err)
+		}
+		if c.keepalive.Time != defaultKeepaliveTime {
+			t.Errorf("keepalive.Time = %v, want %v", c.keepalive.Time, defaultKeepaliveTime)
+		}
+		if c.keepalive.Timeout != defaultKeepaliveTimeout {
+			t.Errorf("keepalive.Timeout = %v, want %v", c.keepalive.Timeout, defaultKeepaliveTimeout)
+		}
+	})
+
+	t.Run("custom values preserved", func(t *testing.T) {
+		cfg := baseCfg()
+		cfg.KeepaliveTime = 45 * time.Second
+		cfg.KeepaliveTimeout = 15 * time.Second
+
+		c, err := NewClient(cfg, nil, nil)
+		if err != nil {
+			t.Fatalf("NewClient() error: %v", err)
+		}
+		if c.keepalive.Time != 45*time.Second {
+			t.Errorf("keepalive.Time = %v, want 45s", c.keepalive.Time)
+		}
+		if c.keepalive.Timeout != 15*time.Second {
+			t.Errorf("keepalive.Timeout = %v, want 15s", c.keepalive.Timeout)
+		}
+	})
+}
