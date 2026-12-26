@@ -4,6 +4,7 @@ DOCKER    ?= sudo docker
 CLAB_TOPO := deploy/containerlab/topology.clab.yml
 CA_DIR    := deploy/containerlab/.tls/ca
 MGMT_NET  := clab-mgmt
+GO_PKGS   := ./cmd/... ./internal/...
 ENV_FLAG  := $(if $(wildcard .env),--env-file .env,)
 COMPOSE   := $(DOCKER) compose $(ENV_FLAG) -f deploy/compose/docker-compose.yml
 
@@ -11,7 +12,13 @@ build:
 	CGO_ENABLED=0 go build -o bin/collector ./cmd/collector
 
 test:
-	go test -race ./...
+	@cc="$$(go env CC)"; \
+	if [ -n "$$cc" ] && command -v "$$cc" >/dev/null 2>&1; then \
+		CGO_ENABLED=1 go test -race -shuffle=on $(GO_PKGS); \
+	else \
+		echo "note: C compiler '$${cc:-cc}' not found; running tests without -race" >&2; \
+		go test -shuffle=on $(GO_PKGS); \
+	fi
 
 lint:
 	golangci-lint run

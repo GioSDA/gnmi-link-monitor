@@ -94,7 +94,7 @@ Standard Go runtime and process metrics are also exported on `/metrics`.
 
 ```bash
 make build    # CGO_ENABLED=0 go build -o bin/collector ./cmd/collector
-make test     # go test -race ./... (requires CGO_ENABLED=1 and gcc)
+make test     # go test -race -shuffle=on ./cmd/... ./internal/... (runs without -race if no C compiler is available)
 make lint     # golangci-lint run
 make docker   # builds gnmi-kafka-collector:dev
 ```
