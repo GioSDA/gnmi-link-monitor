@@ -293,6 +293,11 @@ func (f *Forwarder) Handle(ctx context.Context, ev gnmi.UpdateEvent) error {
 				}
 				return errors.Join(errs...)
 			}
+			if curr == p.prev {
+				// Returned to the original state before flush; drop the no-op transition.
+				delete(f.pending, lk)
+				return errors.Join(errs...)
+			}
 			if prev != curr {
 				p.ev = ev
 				p.curr = curr

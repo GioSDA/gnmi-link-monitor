@@ -519,3 +519,103 @@ func TestForwarder_FastRecoveryAndFlushOnClose(t *testing.T) {
 		t.Fatalf("expected 3rd firing alert flushed on channel close, got %+v", alerts)
 	}
 }
+
+func TestForwarder_PendingCoalesceDropsReturnToOriginalState(t *testing.T) {
+	pub := &stubPublisher{}
+	m := metrics.New()
+	f, err := NewForwarder(
+		pub,
+		defaultTopics(),
+		m,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		WithTransitionDelay(200*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("NewForwarder() error: %v", err)
+	}
+
+	target := "172.20.20.11:57400"
+	iface := "ethernet-1/1"
+	ts := time.Date(2026, 12, 28, 18, 0, 0, 0, time.UTC)
+
+	// Baseline: admin enable, oper down.
+	_ = f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target, Timestamp: ts, Path: "/interface[name=ethernet-1/1]/admin-state",
+		Keys: map[string]string{"name": iface}, Value: "enable",
+	})
+	_ = f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target, Timestamp: ts, Path: "/interface[name=ethernet-1/1]/oper-state",
+		Keys: map[string]string{"name": iface}, Value: "down",
+	})
+
+	// down -> lower-layer-down -> down within delay cancels pending instead of emitting down -> down.
+	_ = f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target, Timestamp: ts.Add(1 * time.Second), Path: "/interface[name=ethernet-1/1]/oper-state",
+		Keys: map[string]string{"name": iface}, Value: "lower-layer-down", Synced: true,
+	})
+	_ = f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target, Timestamp: ts.Add(1050 * time.Millisecond), Path: "/interface[name=ethernet-1/1]/oper-state",
+		Keys: map[string]string{"name": iface}, Value: "down", Synced: true,
+	})
+	// Trailing admin disable and explicit Flush must not emit a phantom transition.
+	_ = f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target, Timestamp: ts.Add(1100 * time.Millisecond), Path: "/interface[name=ethernet-1/1]/admin-state",
+		Keys: map[string]string{"name": iface}, Value: "disable", Synced: true,
+	})
+	if err := f.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush() error: %v", err)
+	}
+
+	for _, r := range pub.records {
+		if r.topic == "events.link" || r.topic == "alerts" {
+			t.Fatalf("expected no transition or alert for down -> lower-layer-down -> down, got %+v", r)
+		}
+	}
+	if got := testutil.ToFloat64(m.InterfaceOperStatus.WithLabelValues(target, iface)); got != 0 {
+		t.Errorf("gnmi_interface_oper_status = %v, want 0", got)
+	}
+	if got := testutil.ToFloat64(m.LinkTransitions.WithLabelValues(target, iface, "down")); got != 0 {
+		t.Errorf("gnmi_link_transitions_total(down) = %v, want 0", got)
+	}
+
+	// Ensure up -> lower-layer-down -> down still coalesces to a single up -> down transition.
+	_ = f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target, Timestamp: ts.Add(2 * time.Second), Path: "/interface[name=ethernet-1/1]/admin-state",
+		Keys: map[string]string{"name": iface}, Value: "enable", Synced: true,
+	})
+	_ = f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target, Timestamp: ts.Add(2 * time.Second), Path: "/interface[name=ethernet-1/1]/oper-state",
+		Keys: map[string]string{"name": iface}, Value: "up", Synced: true,
+	})
+	pub.records = nil
+
+	_ = f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target, Timestamp: ts.Add(3 * time.Second), Path: "/interface[name=ethernet-1/1]/oper-state",
+		Keys: map[string]string{"name": iface}, Value: "lower-layer-down", Synced: true,
+	})
+	downTS := ts.Add(3050 * time.Millisecond)
+	_ = f.Handle(context.Background(), gnmi.UpdateEvent{
+		Target: target, Timestamp: downTS, Path: "/interface[name=ethernet-1/1]/oper-state",
+		Keys: map[string]string{"name": iface}, Value: "down", Synced: true,
+	})
+	if err := f.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush() error: %v", err)
+	}
+
+	var linkEvents []LinkEvent
+	var alerts []Alert
+	for _, r := range pub.records {
+		switch r.topic {
+		case "events.link":
+			linkEvents = append(linkEvents, r.payload.(LinkEvent))
+		case "alerts":
+			alerts = append(alerts, r.payload.(Alert))
+		}
+	}
+	if len(linkEvents) != 1 || linkEvents[0].PreviousState != "up" || linkEvents[0].CurrentState != "down" || !linkEvents[0].Timestamp.Equal(downTS) {
+		t.Fatalf("unexpected coalesced linkEvents: %+v", linkEvents)
+	}
+	if len(alerts) != 1 || alerts[0].Severity != "critical" || alerts[0].Status != "firing" {
+		t.Fatalf("unexpected coalesced alerts: %+v", alerts)
+	}
+}
