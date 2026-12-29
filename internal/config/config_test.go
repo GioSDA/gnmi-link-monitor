@@ -126,6 +126,11 @@ func TestLoadFrom_Errors(t *testing.T) {
 			wantErr: "GNMI_PASS is required",
 		},
 		{
+			name:    "whitespace-only GNMI_PASS",
+			mutate:  func(m map[string]string) { m["GNMI_PASS"] = "   " },
+			wantErr: "GNMI_PASS is required",
+		},
+		{
 			name:    "missing KAFKA_BROKERS",
 			mutate:  func(m map[string]string) { delete(m, "KAFKA_BROKERS") },
 			wantErr: "KAFKA_BROKERS is required",
