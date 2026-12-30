@@ -158,7 +158,7 @@ func (c Config) Validate() error {
 		}
 	}
 
-	if c.GNMIUser == "" {
+	if strings.TrimSpace(c.GNMIUser) == "" {
 		errs = append(errs, errors.New("GNMI_USER is required"))
 	}
 	if strings.TrimSpace(c.GNMIPass) == "" {

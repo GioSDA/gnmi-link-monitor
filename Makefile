@@ -49,6 +49,6 @@ lab-up: docker net-up cert-up
 		sudo -E containerlab deploy -t $(CLAB_TOPO)
 
 lab-down:
-	-$(COMPOSE) down
 	-sudo containerlab destroy -t $(CLAB_TOPO) --cleanup
+	-$(COMPOSE) down
 	-@$(DOCKER) network rm $(MGMT_NET) >/dev/null 2>&1 || true
