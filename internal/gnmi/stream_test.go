@@ -467,3 +467,184 @@ func TestNewClient_KeepaliveParams(t *testing.T) {
 		}
 	})
 }
+
+type flakySyncGNMIServer struct {
+	gnmipb.UnimplementedGNMIServer
+	onCall func(callNum int, stream grpc.BidiStreamingServer[gnmipb.SubscribeRequest, gnmipb.SubscribeResponse]) error
+	calls  atomic.Int32
+}
+
+func (s *flakySyncGNMIServer) Subscribe(stream grpc.BidiStreamingServer[gnmipb.SubscribeRequest, gnmipb.SubscribeResponse]) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	return s.onCall(int(s.calls.Add(1)), stream)
+}
+
+func startFlakyGNMIServer(t *testing.T, srv *flakySyncGNMIServer) string {
+	t.Helper()
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	grpcSrv := grpc.NewServer()
+	gnmipb.RegisterGNMIServer(grpcSrv, srv)
+	go func() {
+		_ = grpcSrv.Serve(lis)
+	}()
+	t.Cleanup(func() {
+		grpcSrv.Stop()
+		_ = lis.Close()
+	})
+	return lis.Addr().String()
+}
+
+func TestClient_BackoffRequiresSustainedSync(t *testing.T) {
+	t.Run("default backoff reset window", func(t *testing.T) {
+		c, err := NewClient(StreamConfig{
+			Targets:      []string{"127.0.0.1:57400"},
+			Username:     "admin",
+			Password:     "secret",
+			TLS:          TLSOptions{Insecure: true},
+			BackoffReset: -1 * time.Second,
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("NewClient() error: %v", err)
+		}
+		if c.backoffReset != defaultBackoffReset {
+			t.Errorf("backoffReset = %v, want %v", c.backoffReset, defaultBackoffReset)
+		}
+	})
+
+	t.Run("immediate drop after SyncResponse keeps backing off", func(t *testing.T) {
+		callTimes := make(chan time.Time, 4)
+		srv := &flakySyncGNMIServer{
+			onCall: func(_ int, stream grpc.BidiStreamingServer[gnmipb.SubscribeRequest, gnmipb.SubscribeResponse]) error {
+				callTimes <- time.Now()
+				if err := stream.Send(&gnmipb.SubscribeResponse{
+					Response: &gnmipb.SubscribeResponse_SyncResponse{SyncResponse: true},
+				}); err != nil {
+					return err
+				}
+				return status.Error(codes.Unavailable, "dropped right after sync")
+			},
+		}
+		addr := startFlakyGNMIServer(t, srv)
+
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		client, err := NewClient(StreamConfig{
+			Targets:        []string{addr},
+			Username:       "admin",
+			Password:       "secret",
+			TLS:            TLSOptions{Insecure: true},
+			InitialBackoff: 30 * time.Millisecond,
+			MaxBackoff:     120 * time.Millisecond,
+			BackoffReset:   200 * time.Millisecond,
+		}, nil, logger)
+		if err != nil {
+			t.Fatalf("NewClient() error: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		out := make(chan UpdateEvent, 4)
+		done := make(chan error, 1)
+		go func() {
+			done <- client.Run(ctx, out)
+		}()
+
+		var times []time.Time
+		deadline := time.After(2 * time.Second)
+		for len(times) < 4 {
+			select {
+			case ts := <-callTimes:
+				times = append(times, ts)
+			case <-deadline:
+				t.Fatalf("timed out waiting for 4 attempts, got %d", len(times))
+			}
+		}
+		cancel()
+		<-done
+
+		gap23 := times[2].Sub(times[1])
+		gap34 := times[3].Sub(times[2])
+		if gap23 < 45*time.Millisecond {
+			t.Errorf("second reconnect gap = %v, want >= 45ms (expected 60ms backoff)", gap23)
+		}
+		if gap34 < 90*time.Millisecond {
+			t.Errorf("third reconnect gap = %v, want >= 90ms (expected 120ms backoff)", gap34)
+		}
+	})
+
+	t.Run("sustained sync resets backoff to initial", func(t *testing.T) {
+		droppedAt := make(chan time.Time, 1)
+		reconnectedAt := make(chan time.Time, 1)
+		srv := &flakySyncGNMIServer{
+			onCall: func(callNum int, stream grpc.BidiStreamingServer[gnmipb.SubscribeRequest, gnmipb.SubscribeResponse]) error {
+				switch callNum {
+				case 1, 2:
+					return status.Error(codes.Unavailable, "initial failure")
+				case 3:
+					if err := stream.Send(&gnmipb.SubscribeResponse{
+						Response: &gnmipb.SubscribeResponse_SyncResponse{SyncResponse: true},
+					}); err != nil {
+						return err
+					}
+					time.Sleep(80 * time.Millisecond)
+					droppedAt <- time.Now()
+					return status.Error(codes.Unavailable, "drop after sustained sync")
+				default:
+					reconnectedAt <- time.Now()
+					<-stream.Context().Done()
+					return nil
+				}
+			},
+		}
+		addr := startFlakyGNMIServer(t, srv)
+
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		client, err := NewClient(StreamConfig{
+			Targets:        []string{addr},
+			Username:       "admin",
+			Password:       "secret",
+			TLS:            TLSOptions{Insecure: true},
+			InitialBackoff: 20 * time.Millisecond,
+			MaxBackoff:     120 * time.Millisecond,
+			BackoffReset:   60 * time.Millisecond,
+		}, nil, logger)
+		if err != nil {
+			t.Fatalf("NewClient() error: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		out := make(chan UpdateEvent, 4)
+		done := make(chan error, 1)
+		go func() {
+			done <- client.Run(ctx, out)
+		}()
+
+		var dropTS, reconnTS time.Time
+		deadline := time.After(2 * time.Second)
+		select {
+		case dropTS = <-droppedAt:
+		case <-deadline:
+			t.Fatal("timed out waiting for sustained sync drop")
+		}
+		select {
+		case reconnTS = <-reconnectedAt:
+		case <-deadline:
+			t.Fatal("timed out waiting for reconnect after sustained sync")
+		}
+		cancel()
+		<-done
+
+		gap := reconnTS.Sub(dropTS)
+		if gap > 60*time.Millisecond {
+			t.Errorf("reconnect gap after sustained sync = %v, want <= 60ms (expected reset to 20ms)", gap)
+		}
+	})
+}

@@ -20,6 +20,7 @@ import (
 const (
 	defaultInitialBackoff   = 1 * time.Second
 	defaultMaxBackoff       = 30 * time.Second
+	defaultBackoffReset     = 30 * time.Second
 	defaultKeepaliveTime    = 30 * time.Second
 	defaultKeepaliveTimeout = 10 * time.Second
 )
@@ -51,6 +52,7 @@ type StreamConfig struct {
 	Subscriptions    []SubscriptionSpec
 	InitialBackoff   time.Duration
 	MaxBackoff       time.Duration
+	BackoffReset     time.Duration
 	KeepaliveTime    time.Duration
 	KeepaliveTimeout time.Duration
 }
@@ -71,15 +73,16 @@ func DefaultInterfaceSubscriptions() []SubscriptionSpec {
 
 // Client manages persistent gNMI Subscribe streams across multiple targets.
 type Client struct {
-	cfg        StreamConfig
-	creds      credentials.TransportCredentials
-	rpcCreds   MetadataCredentials
-	subReq     *gnmipb.SubscribeRequest
-	keepalive  keepalive.ClientParameters
-	metrics    *metrics.Metrics
-	logger     *slog.Logger
-	initBack   time.Duration
-	maxBackoff time.Duration
+	cfg          StreamConfig
+	creds        credentials.TransportCredentials
+	rpcCreds     MetadataCredentials
+	subReq       *gnmipb.SubscribeRequest
+	keepalive    keepalive.ClientParameters
+	metrics      *metrics.Metrics
+	logger       *slog.Logger
+	initBack     time.Duration
+	maxBackoff   time.Duration
+	backoffReset time.Duration
 }
 
 // NewClient validates cfg and builds a reusable gNMI streaming client.
@@ -118,6 +121,11 @@ func NewClient(cfg StreamConfig, m *metrics.Metrics, logger *slog.Logger) (*Clie
 		maxBack = initBack
 	}
 
+	backoffReset := cfg.BackoffReset
+	if backoffReset <= 0 {
+		backoffReset = defaultBackoffReset
+	}
+
 	keepaliveTime := cfg.KeepaliveTime
 	if keepaliveTime <= 0 {
 		keepaliveTime = defaultKeepaliveTime
@@ -145,10 +153,11 @@ func NewClient(cfg StreamConfig, m *metrics.Metrics, logger *slog.Logger) (*Clie
 			Timeout:             keepaliveTimeout,
 			PermitWithoutStream: false,
 		},
-		metrics:    m,
-		logger:     logger,
-		initBack:   initBack,
-		maxBackoff: maxBack,
+		metrics:      m,
+		logger:       logger,
+		initBack:     initBack,
+		maxBackoff:   maxBack,
+		backoffReset: backoffReset,
 	}, nil
 }
 
@@ -213,15 +222,15 @@ func (c *Client) runTargetLoop(ctx context.Context, target string, out chan<- Up
 			return
 		}
 
-		synced, err := c.streamOnce(ctx, target, out)
+		syncedFor, err := c.streamOnce(ctx, target, out)
 		c.setTargetUp(target, false)
 
 		if ctx.Err() != nil {
 			return
 		}
 
-		if synced {
-			// Reset backoff if the previous session reached sync before dropping.
+		if syncedFor >= c.backoffReset {
+			// Reset backoff only after the session stayed synced long enough to be considered healthy.
 			backoff = c.initBack
 		}
 
@@ -246,7 +255,7 @@ func (c *Client) runTargetLoop(ctx context.Context, target string, out chan<- Up
 	}
 }
 
-func (c *Client) streamOnce(ctx context.Context, target string, out chan<- UpdateEvent) (bool, error) {
+func (c *Client) streamOnce(ctx context.Context, target string, out chan<- UpdateEvent) (syncedFor time.Duration, err error) {
 	conn, err := grpc.NewClient(
 		target,
 		grpc.WithTransportCredentials(c.creds),
@@ -254,42 +263,50 @@ func (c *Client) streamOnce(ctx context.Context, target string, out chan<- Updat
 		grpc.WithKeepaliveParams(c.keepalive),
 	)
 	if err != nil {
-		return false, fmt.Errorf("create gRPC client: %w", err)
+		return 0, fmt.Errorf("create gRPC client: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
 
 	stream, err := gnmipb.NewGNMIClient(conn).Subscribe(ctx)
 	if err != nil {
-		return false, fmt.Errorf("open Subscribe stream: %w", err)
+		return 0, fmt.Errorf("open Subscribe stream: %w", err)
 	}
 
 	if err := stream.Send(c.subReq); err != nil {
-		return false, fmt.Errorf("send SubscribeRequest: %w", err)
+		return 0, fmt.Errorf("send SubscribeRequest: %w", err)
 	}
 
-	synced := false
+	var syncedAt time.Time
+	defer func() {
+		if !syncedAt.IsZero() {
+			syncedFor = time.Since(syncedAt)
+		}
+	}()
+
 	for {
 		resp, err := stream.Recv()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				return synced, errors.New("stream closed by target (EOF)")
+				return 0, errors.New("stream closed by target (EOF)")
 			}
-			return synced, fmt.Errorf("recv SubscribeResponse: %w", err)
+			return 0, fmt.Errorf("recv SubscribeResponse: %w", err)
 		}
 
 		switch r := resp.GetResponse().(type) {
 		case *gnmipb.SubscribeResponse_Update:
-			if err := c.emitNotification(ctx, target, r.Update, synced, out); err != nil {
-				return synced, err
+			if err := c.emitNotification(ctx, target, r.Update, !syncedAt.IsZero(), out); err != nil {
+				return 0, err
 			}
 		case *gnmipb.SubscribeResponse_SyncResponse:
 			if r.SyncResponse {
-				synced = true
+				if syncedAt.IsZero() {
+					syncedAt = time.Now()
+				}
 				c.setTargetUp(target, true)
 				c.logger.Info("gNMI target synced", slog.String("target", target))
 			}
 		case *gnmipb.SubscribeResponse_Error:
-			return synced, fmt.Errorf("target returned gNMI error: %s", resp.String())
+			return 0, fmt.Errorf("target returned gNMI error: %s", resp.String())
 		}
 	}
 }
