@@ -566,7 +566,9 @@ func TestClient_BackoffRequiresSustainedSync(t *testing.T) {
 			}
 		}
 		cancel()
-		<-done
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("Client.Run() unexpected error: %v", err)
+		}
 
 		gap23 := times[2].Sub(times[1])
 		gap34 := times[3].Sub(times[2])
@@ -640,7 +642,9 @@ func TestClient_BackoffRequiresSustainedSync(t *testing.T) {
 			t.Fatal("timed out waiting for reconnect after sustained sync")
 		}
 		cancel()
-		<-done
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("Client.Run() unexpected error: %v", err)
+		}
 
 		gap := reconnTS.Sub(dropTS)
 		if gap > 60*time.Millisecond {
