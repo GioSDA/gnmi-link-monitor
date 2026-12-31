@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -33,7 +34,11 @@ type Metrics struct {
 	KafkaPublished      *prometheus.CounterVec
 	KafkaErrors         *prometheus.CounterVec
 
-	ready atomic.Bool
+	ready      atomic.Bool
+	readyCheck atomic.Pointer[func() bool]
+
+	mu        sync.RWMutex
+	targetsUp map[string]struct{}
 }
 
 // New creates a Metrics instance backed by an isolated Prometheus registry.
@@ -45,7 +50,8 @@ func New() *Metrics {
 	)
 
 	m := &Metrics{
-		Registry: reg,
+		Registry:  reg,
+		targetsUp: make(map[string]struct{}),
 		TargetUp: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "gnmi_target_up",
 			Help: "Whether the gNMI target stream is currently connected and synced (1 = up, 0 = down).",
@@ -89,19 +95,50 @@ func New() *Metrics {
 	return m
 }
 
-// SetReady updates the readiness state reported by /readyz.
+// SetReady updates the lifecycle readiness flag reported by /readyz.
 func (m *Metrics) SetReady(ready bool) {
 	m.ready.Store(ready)
 }
 
-// Ready reports the current readiness state.
-func (m *Metrics) Ready() bool {
-	return m.ready.Load()
+// SetReadyCheck registers an optional predicate that must return true (in addition
+// to SetReady(true)) for /readyz to report ready. Passing nil clears the predicate.
+func (m *Metrics) SetReadyCheck(check func() bool) {
+	if check == nil {
+		m.readyCheck.Store(nil)
+		return
+	}
+	m.readyCheck.Store(&check)
 }
 
-// SetTargetUp sets gnmi_target_up to 1 (up) or 0 (down).
+// Ready reports the current readiness state.
+func (m *Metrics) Ready() bool {
+	if !m.ready.Load() {
+		return false
+	}
+	if check := m.readyCheck.Load(); check != nil {
+		return (*check)()
+	}
+	return true
+}
+
+// SetTargetUp sets gnmi_target_up to 1 (up) or 0 (down) and updates the synced target set.
 func (m *Metrics) SetTargetUp(target string, up bool) {
 	m.TargetUp.WithLabelValues(target).Set(boolGauge(up))
+	m.mu.Lock()
+	if up {
+		m.targetsUp[target] = struct{}{}
+	} else {
+		delete(m.targetsUp, target)
+	}
+	m.mu.Unlock()
+}
+
+// SyncedTargets returns the number of targets currently marked up/synced.
+func (m *Metrics) SyncedTargets() int {
+	m.mu.RLock()
+	n := len(m.targetsUp)
+	m.mu.RUnlock()
+	return n
 }
 
 // SetInterfaceOperStatus sets gnmi_interface_oper_status to 1 (up) or 0 (down).
@@ -190,6 +227,7 @@ func Serve(ctx context.Context, addr string, m *Metrics, logger *slog.Logger) er
 	case err := <-errCh:
 		return err
 	case <-ctx.Done():
+		m.SetReady(false)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
 		defer cancel()
 

@@ -79,10 +79,66 @@ func TestMetrics_HealthAndReadiness(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), `"ready"`) {
 		t.Errorf("ready GET /readyz body = %q, want ready", rec.Body.String())
 	}
+
+	// Optional readyCheck gates /readyz even when SetReady(true).
+	depReady := false
+	m.SetReadyCheck(func() bool { return depReady })
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /readyz with failing check status = %d, want 503", rec.Code)
+	}
+
+	depReady = true
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /readyz with passing check status = %d, want 200", rec.Code)
+	}
+
+	// SetReady(false) overrides a passing readyCheck.
+	m.SetReady(false)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /readyz after SetReady(false) status = %d, want 503", rec.Code)
+	}
+
+	// Clearing readyCheck restores lifecycle-only readiness.
+	m.SetReadyCheck(nil)
+	m.SetReady(true)
+	if !m.Ready() {
+		t.Fatal("expected Ready() == true after clearing readyCheck")
+	}
+}
+
+func TestMetrics_SyncedTargets(t *testing.T) {
+	m := New()
+	if got := m.SyncedTargets(); got != 0 {
+		t.Fatalf("initial SyncedTargets() = %d, want 0", got)
+	}
+
+	m.SetTargetUp("172.20.20.11:57400", true)
+	m.SetTargetUp("172.20.20.11:57400", true) // duplicate update stays 1
+	m.SetTargetUp("172.20.20.12:57400", true)
+	if got := m.SyncedTargets(); got != 2 {
+		t.Fatalf("SyncedTargets() = %d, want 2", got)
+	}
+
+	m.SetTargetUp("172.20.20.11:57400", false)
+	if got := m.SyncedTargets(); got != 1 {
+		t.Fatalf("SyncedTargets() after drop = %d, want 1", got)
+	}
+
+	m.SetTargetUp("172.20.20.12:57400", false)
+	if got := m.SyncedTargets(); got != 0 {
+		t.Fatalf("SyncedTargets() after all down = %d, want 0", got)
+	}
 }
 
 func TestServe_GracefulShutdown(t *testing.T) {
 	m := New()
+	m.SetReady(true)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -102,5 +158,9 @@ func TestServe_GracefulShutdown(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Serve() did not shut down within timeout")
+	}
+
+	if m.Ready() {
+		t.Error("expected Ready() == false after Serve shutdown")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -20,8 +21,13 @@ import (
 const (
 	updatesBufferSize   = 256
 	kafkaPingTimeout    = 5 * time.Second
+	kafkaReadyInterval  = 10 * time.Second
 	linkTransitionDelay = 500 * time.Millisecond
 )
+
+type kafkaPinger interface {
+	Ping(ctx context.Context) error
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -55,10 +61,12 @@ func run(ctx context.Context, logLevel *slog.LevelVar, logger *slog.Logger) erro
 	}
 	defer producer.Close()
 
+	var kafkaReady atomic.Bool
 	pingCtx, pingCancel := context.WithTimeout(ctx, kafkaPingTimeout)
 	if err := producer.Ping(pingCtx); err != nil {
 		logger.Warn("kafka broker not reachable at startup; continuing", slog.Any("error", err))
 	} else {
+		kafkaReady.Store(true)
 		logger.Info("kafka broker reachable", slog.Any("brokers", cfg.KafkaBrokers))
 	}
 	pingCancel()
@@ -86,8 +94,19 @@ func run(ctx context.Context, logLevel *slog.LevelVar, logger *slog.Logger) erro
 
 	g, gCtx := errgroup.WithContext(ctx)
 
+	m.SetReadyCheck(func() bool {
+		return gCtx.Err() == nil && kafkaReady.Load() && m.SyncedTargets() > 0
+	})
+	m.SetReady(true)
+	defer m.SetReady(false)
+
 	g.Go(func() error {
 		return metrics.Serve(gCtx, cfg.MetricsAddr, m, logger)
+	})
+
+	g.Go(func() error {
+		monitorKafkaReadiness(gCtx, producer, &kafkaReady, kafkaReadyInterval, kafkaPingTimeout, logger)
+		return nil
 	})
 
 	g.Go(func() error {
@@ -99,13 +118,43 @@ func run(ctx context.Context, logLevel *slog.LevelVar, logger *slog.Logger) erro
 		return forwarder.Run(gCtx, updates)
 	})
 
-	m.SetReady(true)
-	defer m.SetReady(false)
-
 	if err := g.Wait(); err != nil {
 		return fmt.Errorf("collector runtime error: %w", err)
 	}
 
 	logger.Info("collector shutting down")
 	return nil
+}
+
+func monitorKafkaReadiness(
+	ctx context.Context,
+	p kafkaPinger,
+	ready *atomic.Bool,
+	interval, timeout time.Duration,
+	logger *slog.Logger,
+) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pingCtx, cancel := context.WithTimeout(ctx, timeout)
+			err := p.Ping(pingCtx)
+			cancel()
+			if ctx.Err() != nil {
+				return
+			}
+
+			ok := err == nil
+			prev := ready.Swap(ok)
+			if ok && !prev {
+				logger.Info("kafka broker reachable")
+			} else if !ok && prev {
+				logger.Warn("kafka broker unreachable", slog.Any("error", err))
+			}
+		}
+	}
 }
