@@ -160,7 +160,7 @@ func TestForwarder_LinkTransitionsAndRecovery(t *testing.T) {
 		t.Fatalf("published records after recovery = %d, want 9", len(pub.records))
 	}
 	alertUp, ok := pub.records[8].payload.(Alert)
-	if !ok || alertUp.Status != "resolved" || alertUp.Severity != "resolved" {
+	if !ok || alertUp.Status != "resolved" || alertUp.Severity != "info" {
 		t.Errorf("unexpected recovery Alert: %+v", pub.records[8])
 	}
 	if got := testutil.ToFloat64(m.InterfaceOperStatus.WithLabelValues(target, iface)); got != 1 {
@@ -495,8 +495,8 @@ func TestForwarder_FastRecoveryAndFlushOnClose(t *testing.T) {
 	if alerts[0].Status != "firing" || alerts[0].Severity != "critical" {
 		t.Errorf("alerts[0] = %+v, want firing critical", alerts[0])
 	}
-	if alerts[1].Status != "resolved" || alerts[1].Severity != "resolved" {
-		t.Errorf("alerts[1] = %+v, want resolved", alerts[1])
+	if alerts[1].Status != "resolved" || alerts[1].Severity != "info" {
+		t.Errorf("alerts[1] = %+v, want status=resolved severity=info", alerts[1])
 	}
 
 	// Closing updates channel flushes any pending down transition before exit.

@@ -55,7 +55,7 @@ Created automatically by `kafka-init` (3 partitions, replication factor 1):
 | --- | --- | --- |
 | `telemetry.interfaces` | `<target>:<interface>` | Normalized gNMI leaf `UpdateEvent` records (both baseline sync and live updates) |
 | `events.link` | `<target>:<interface>` | `LinkEvent` JSON emitted on `oper-state` transitions |
-| `alerts` | `<target>:<interface>` | `Alert` JSON (`InterfaceDown`): `firing` (`warning` if admin-disabled, `critical` otherwise) or `resolved` on recovery to `up` |
+| `alerts` | `<target>:<interface>` | `Alert` JSON (`InterfaceDown`): `firing` (`warning` if admin-disabled, `critical` otherwise) or `resolved` (`info` severity) on recovery to `up` |
 | `telemetry.bgp` | — | Reserved for Phase 2 (not yet produced) |
 
 ## Prometheus Metrics

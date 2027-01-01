@@ -395,7 +395,7 @@ func buildAlert(ev LinkEvent) (Alert, bool) {
 	if ev.PreviousState != "up" {
 		return Alert{
 			AlertName:     "InterfaceDown",
-			Severity:      "resolved",
+			Severity:      "info",
 			Status:        "resolved",
 			Target:        ev.Target,
 			Interface:     ev.Interface,
