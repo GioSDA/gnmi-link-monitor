@@ -7,6 +7,9 @@ MGMT_NET  := clab-mgmt
 GO_PKGS   := ./cmd/... ./internal/...
 ENV_FLAG  := $(if $(wildcard .env),--env-file .env,)
 COMPOSE   := $(DOCKER) compose $(ENV_FLAG) -f deploy/compose/docker-compose.yml
+LOAD_ENV  := set -a && { [ ! -f .env ] || . ./.env; } && set +a && \
+	: "$${GNMI_USER:?GNMI_USER must be set in .env or environment}" && \
+	: "$${GNMI_PASS:?GNMI_PASS must be set in .env or environment}"
 
 build:
 	CGO_ENABLED=0 go build -o bin/collector ./cmd/collector
@@ -41,12 +44,11 @@ cert-up:
 		chmod 600 $(CA_DIR)/ca.key && \
 		chmod 644 $(CA_DIR)/ca.pem)
 
-lab-up: docker net-up cert-up
+lab-up:
+	@$(LOAD_ENV)
+	$(MAKE) docker net-up cert-up
 	$(COMPOSE) up -d --force-recreate --wait
-	@set -a && { [ ! -f .env ] || . ./.env; } && set +a && \
-		: "$${GNMI_USER:?GNMI_USER must be set in .env or environment}" && \
-		: "$${GNMI_PASS:?GNMI_PASS must be set in .env or environment}" && \
-		sudo -E containerlab deploy -t $(CLAB_TOPO)
+	@$(LOAD_ENV) && sudo -E containerlab deploy -t $(CLAB_TOPO)
 
 lab-down:
 	-sudo containerlab destroy -t $(CLAB_TOPO) --cleanup
