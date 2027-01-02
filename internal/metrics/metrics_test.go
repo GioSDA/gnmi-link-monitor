@@ -177,3 +177,38 @@ func TestNewServer_Timeouts(t *testing.T) {
 		t.Errorf("IdleTimeout = %v, want %v", srv.IdleTimeout, defaultIdleTimeout)
 	}
 }
+
+func TestMetrics_Init(t *testing.T) {
+	m := New()
+	m.SetTargetUp("172.20.20.11:57400", false)
+	m.IncKafkaPublished("events.link")
+
+	m.Init(
+		[]string{"172.20.20.11:57400", "172.20.20.12:57400", ""},
+		[]string{"events.link", "alerts", ""},
+	)
+
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", rec.Code)
+	}
+
+	body := rec.Body.String()
+	wantLines := []string{
+		`gnmi_target_up{target="172.20.20.11:57400"} 0`,
+		`gnmi_target_up{target="172.20.20.12:57400"} 0`,
+		`kafka_messages_published_total{topic="events.link"} 1`, // existing count preserved
+		`kafka_messages_published_total{topic="alerts"} 0`,
+		`kafka_publish_errors_total{topic="events.link"} 0`,
+		`kafka_publish_errors_total{topic="alerts"} 0`,
+	}
+	for _, want := range wantLines {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics output missing %q\nbody:\n%s", want, body)
+		}
+	}
+	if m.SyncedTargets() != 0 {
+		t.Errorf("SyncedTargets() = %d, want 0", m.SyncedTargets())
+	}
+}

@@ -54,6 +54,12 @@ func run(ctx context.Context, logLevel *slog.LevelVar, logger *slog.Logger) erro
 	logger.Info("collector starting", slog.Any("config", cfg))
 
 	m := metrics.New()
+	m.Init(cfg.GNMITargets, []string{
+		cfg.KafkaTopics.Interfaces,
+		cfg.KafkaTopics.BGP,
+		cfg.KafkaTopics.LinkEvents,
+		cfg.KafkaTopics.Alerts,
+	})
 
 	producer, err := kafka.NewProducer(cfg.KafkaBrokers, m)
 	if err != nil {

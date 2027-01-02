@@ -123,6 +123,24 @@ func (m *Metrics) Ready() bool {
 	return true
 }
 
+// Init pre-initializes target gauges and Kafka counters to 0 for configured labels
+// so Prometheus rate()/increase() queries observe the first increment.
+func (m *Metrics) Init(targets, topics []string) {
+	for _, target := range targets {
+		if target == "" {
+			continue
+		}
+		m.SetTargetUp(target, false)
+	}
+	for _, topic := range topics {
+		if topic == "" {
+			continue
+		}
+		m.KafkaPublished.WithLabelValues(topic).Add(0)
+		m.KafkaErrors.WithLabelValues(topic).Add(0)
+	}
+}
+
 // SetTargetUp sets gnmi_target_up to 1 (up) or 0 (down) and updates the synced target set.
 func (m *Metrics) SetTargetUp(target string, up bool) {
 	m.TargetUp.WithLabelValues(target).Set(boolGauge(up))
