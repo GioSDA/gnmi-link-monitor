@@ -164,3 +164,16 @@ func TestServe_GracefulShutdown(t *testing.T) {
 		t.Error("expected Ready() == false after Serve shutdown")
 	}
 }
+
+func TestNewServer_Timeouts(t *testing.T) {
+	srv := NewServer(":2112", New())
+	if srv.ReadHeaderTimeout != defaultReadHeaderTimeout {
+		t.Errorf("ReadHeaderTimeout = %v, want %v", srv.ReadHeaderTimeout, defaultReadHeaderTimeout)
+	}
+	if srv.WriteTimeout != defaultWriteTimeout {
+		t.Errorf("WriteTimeout = %v, want %v", srv.WriteTimeout, defaultWriteTimeout)
+	}
+	if srv.IdleTimeout != defaultIdleTimeout {
+		t.Errorf("IdleTimeout = %v, want %v", srv.IdleTimeout, defaultIdleTimeout)
+	}
+}

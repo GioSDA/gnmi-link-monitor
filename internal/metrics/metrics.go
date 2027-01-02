@@ -19,6 +19,8 @@ import (
 
 const (
 	defaultReadHeaderTimeout = 5 * time.Second
+	defaultWriteTimeout      = 30 * time.Second
+	defaultIdleTimeout       = 60 * time.Second
 	defaultShutdownTimeout   = 5 * time.Second
 )
 
@@ -194,6 +196,8 @@ func NewServer(addr string, m *Metrics) *http.Server {
 		Addr:              addr,
 		Handler:           m.Handler(),
 		ReadHeaderTimeout: defaultReadHeaderTimeout,
+		WriteTimeout:      defaultWriteTimeout,
+		IdleTimeout:       defaultIdleTimeout,
 	}
 }
 
