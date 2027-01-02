@@ -178,8 +178,8 @@ func BuildSubscribeRequest(specs []SubscriptionSpec) (*gnmipb.SubscribeRequest, 
 			Path: p,
 			Mode: spec.Mode,
 		}
-		if spec.SampleInterval > 0 {
-			sub.SampleInterval = uint64(spec.SampleInterval.Nanoseconds())
+		if ns := spec.SampleInterval.Nanoseconds(); ns > 0 {
+			sub.SampleInterval = uint64(ns)
 		}
 		subs = append(subs, sub)
 	}
